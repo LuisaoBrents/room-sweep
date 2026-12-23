@@ -7,7 +7,9 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -15,7 +17,12 @@ import numpy as np
 from scipy import signal
 from scipy.io import wavfile
 
-from room_sweep.audio_io import _build_play_command, _write_temp_wav, check_audio_tools
+from room_sweep.audio_io import (
+    _build_play_command,
+    _read_parec_stream,
+    _write_temp_wav,
+    check_audio_tools,
+)
 from room_sweep.dsp import (
     SweepConfig,
     analyze_recording,
@@ -25,11 +32,12 @@ from room_sweep.dsp import (
     freq_to_note,
     generate_ess,
     generate_synthetic_demo,
+    reanalyze_measurement,
     sample_curve_by_octave,
 )
 from room_sweep.recommendations import (
-    EDIFIER_CONNEX_BANDS,
     STANDARD_EQ_BANDS,
+    TuningGuide,
     build_room_tuning_guide,
     default_easyeffects_output_dir,
     export_easyeffects_preset,
@@ -53,7 +61,7 @@ class TestDSP(unittest.TestCase):
             duration_s=4.0,
             level_dbfs=-12.0,
         )
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         delay_ms_expected = 40.0
         delay_samples = int(round((delay_ms_expected / 1000.0) * cfg.sample_rate))
         rec = np.concatenate([np.zeros(delay_samples), playback[:, 0].astype(np.float64)])
@@ -75,7 +83,7 @@ class TestDSP(unittest.TestCase):
             duration_s=4.0,
             level_dbfs=-18.0,
         )
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         rec = playback[:, 0].astype(np.float64)
         # Search up to 400 Hz on a 25-400 Hz sweep: edge margin must ignore fade roll-off.
         result = analyze_recording(rec, inv_filter, cfg, label="EdgeCheck", analysis_f_max=400.0)
@@ -90,7 +98,7 @@ class TestDSP(unittest.TestCase):
             duration_s=5.0,
             level_dbfs=-12.0,
         )
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         delay_samples = int(round(0.028 * cfg.sample_rate))
         sig = np.concatenate([np.zeros(delay_samples), playback[:, 0].astype(np.float64)])
 
@@ -129,7 +137,7 @@ class TestDSP(unittest.TestCase):
 
     def test_multipoint_averaging(self) -> None:
         cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=3.5)
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         base = playback[:, 0].astype(np.float64)
 
         s1 = signal.sosfilt(
@@ -161,7 +169,7 @@ class TestDSP(unittest.TestCase):
 
     def test_q_factor_distinguishes_wide_and_narrow_peaks(self) -> None:
         cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=5.0)
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         sig = playback[:, 0].astype(np.float64)
         sos = np.vstack(
             [
@@ -182,7 +190,7 @@ class TestDSP(unittest.TestCase):
 
     def test_detect_dips_and_ascii_curve(self) -> None:
         cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0)
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         sig = signal.sosfilt(
             biquad_peaking_sos(140.0, -8.0, 4.0, cfg.sample_rate),
             playback[:, 0].astype(np.float64),
@@ -202,7 +210,7 @@ class TestDSP(unittest.TestCase):
         self.assertIn("Full curve (1/3 octave)", ascii_chart)
         self.assertIn("Linearity", ascii_chart)
 
-    def test_cli_full_curve_profile_and_export_csv(self) -> None:
+    def test_cli_full_curve_and_export_csv(self) -> None:
         from room_sweep.__main__ import main as cli_main
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,8 +223,6 @@ class TestDSP(unittest.TestCase):
                         "--full-curve",
                         "--smooth",
                         "6",
-                        "--profile",
-                        "edifier-connex",
                         "--max-eq-freq",
                         "250",
                         "--export-csv",
@@ -227,19 +233,63 @@ class TestDSP(unittest.TestCase):
             out = buf.getvalue()
             self.assertIn("Full curve (1/12 octave)", out)
             self.assertIn("Detected dips / cancellations", out)
-            self.assertIn("Edifier ConneX", out)
+            self.assertIn("Room Tuning Guide (Speaker-Agnostic)", out)
             self.assertTrue(csv_path.exists())
             self.assertIn("freq_hz,mag_raw_db", csv_path.read_text(encoding="utf-8"))
 
     def test_low_snr_no_signal_warning(self) -> None:
         cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=2.0)
-        _, _, inv_filter = generate_ess(cfg)
+        _, inv_filter = generate_ess(cfg)
         rng = np.random.default_rng(7)
         n_total = int((cfg.lead_silence_s + cfg.duration_s + cfg.trail_silence_s) * cfg.sample_rate)
         noise = rng.normal(0.0, 0.002, size=n_total)
         result = analyze_recording(noise, inv_filter, cfg, label="Silence")
         self.assertLess(result.snr_db, 6.0)
         self.assertTrue(any("No sweep signal detected" in w for w in result.warnings))
+
+    def test_demo_right_channel(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0, channel="right")
+        demo = generate_synthetic_demo(cfg)
+        self.assertGreater(demo.snr_db, 15.0)
+        self.assertGreaterEqual(len(demo.peaks), 2)
+        self.assertFalse(any("No sweep signal detected" in w for w in demo.warnings))
+
+    def test_reanalyze_matches_initial_and_keeps_raw_aligned(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0)
+        playback, inv_filter = generate_ess(cfg)
+        sig = signal.sosfilt(
+            biquad_peaking_sos(120.0, 7.5, 5.0, cfg.sample_rate),
+            playback[:, 0].astype(np.float64),
+        )
+        initial_12 = analyze_recording(sig, inv_filter, cfg, smooth_fraction=12.0)
+        fresh_6 = analyze_recording(sig, inv_filter, cfg, smooth_fraction=6.0)
+        reanalyzed_6 = reanalyze_measurement(initial_12, smooth_fraction=6.0)
+
+        np.testing.assert_allclose(reanalyzed_6.mag_raw_db, fresh_6.mag_raw_db, atol=1e-9)
+        np.testing.assert_allclose(reanalyzed_6.mag_smooth_db, fresh_6.mag_smooth_db, atol=1e-9)
+        np.testing.assert_allclose(reanalyzed_6.baseline_db, fresh_6.baseline_db, atol=1e-9)
+        np.testing.assert_allclose(reanalyzed_6.excess_db, fresh_6.excess_db, atol=1e-9)
+
+        ref_mask = (reanalyzed_6.freqs_hz >= 150.0) & (reanalyzed_6.freqs_hz <= 800.0)
+        raw_med = float(np.median(reanalyzed_6.mag_raw_db[ref_mask]))
+        smooth_med = float(np.median(reanalyzed_6.mag_smooth_db[ref_mask]))
+        self.assertAlmostEqual(smooth_med, 0.0, delta=1e-6)
+        self.assertAlmostEqual(raw_med, smooth_med, delta=0.5)
+
+    def test_average_has_no_fake_ir_and_reanalyzes_cleanly(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=3.5)
+        d1 = generate_synthetic_demo(cfg, smooth_fraction=12.0)
+        d2 = generate_synthetic_demo(cfg, smooth_fraction=12.0)
+        avg = average_measurements([d1, d2], smooth_fraction=12.0)
+
+        self.assertIsNone(avg.impulse_response)
+        self.assertIsNone(avg.impulse_time_ms)
+
+        reavg = reanalyze_measurement(avg, smooth_fraction=6.0, analysis_f_max=250.0)
+        self.assertIsNone(reavg.impulse_response)
+        ref_mask = (reavg.freqs_hz >= 150.0) & (reavg.freqs_hz <= 800.0)
+        self.assertAlmostEqual(float(np.median(reavg.mag_smooth_db[ref_mask])), 0.0, delta=1e-6)
+        self.assertAlmostEqual(float(np.median(reavg.mag_raw_db[ref_mask])), 0.0, delta=0.5)
 
 
 class TestAudioIOHelpers(unittest.TestCase):
@@ -281,20 +331,54 @@ class TestAudioIOHelpers(unittest.TestCase):
                 ["paplay", "--volume=65536", "--client-name=room-sweep", "-d", "bluez_output.test.1", "/tmp/test.wav"],
             )
 
+    def test_parec_stream_reader_buffers_unaligned_chunks(self) -> None:
+        expected = np.array([0.25, -0.5, 0.75, -0.125, 0.0, 1.0], dtype="<f4")
+        raw = expected.tobytes()
+        # Split into odd, unaligned byte chunks (3, 5, 1, 7, 2, rest)
+        cuts = [0, 3, 8, 9, 16, 18, len(raw)]
+        parts = [raw[a:b] for a, b in zip(cuts, cuts[1:])]
+
+        class _ChunkedStream:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._it = iter(chunks)
+
+            def read(self, _n: int) -> bytes:
+                return next(self._it, b"")
+
+        received: list[np.ndarray] = []
+        stop = threading.Event()
+        _read_parec_stream(_ChunkedStream(parts), stop, received.append)
+        got = np.concatenate(received)
+        np.testing.assert_array_equal(got, expected)
+
+    def test_run_sh_preserves_caller_cwd(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        run_sh = repo_root / "run.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [str(run_sh), "--demo", "--export-csv", "out.csv"],
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            out_csv = Path(tmp) / "out.csv"
+            self.assertTrue(out_csv.exists())
+            self.assertIn("freq_hz,mag_raw_db", out_csv.read_text(encoding="utf-8"))
+
 
 class TestRecommendationsAndExport(unittest.TestCase):
     def test_guides_and_exporters(self) -> None:
         demo = generate_synthetic_demo()
         self.assertGreaterEqual(len(demo.peaks), 2)
 
-        generic = build_room_tuning_guide(demo.peaks, demo.freqs_hz, demo.excess_db, profile="generic")
-        self.assertEqual(tuple(generic["eq_bands"].keys()), STANDARD_EQ_BANDS)
-        self.assertIn("Generic Monitors", generic["summary"])
-
-        edifier = build_room_tuning_guide(demo.peaks, demo.freqs_hz, demo.excess_db, profile="edifier_connex")
-        self.assertIn(edifier["acoustic_space"], ("0 dB", "-2 dB", "-4 dB"))
-        self.assertEqual(tuple(edifier["eq_bands"].keys()), EDIFIER_CONNEX_BANDS)
-        self.assertIn("Edifier ConneX", edifier["summary"])
+        guide = build_room_tuning_guide(demo.peaks, demo.freqs_hz, demo.excess_db)
+        self.assertIsInstance(guide, TuningGuide)
+        self.assertEqual(tuple(guide.eq_bands.keys()), STANDARD_EQ_BANDS)
+        self.assertIn("Speaker-Agnostic", guide.summary)
+        self.assertTrue(len(guide.placement_notes) >= 1)
+        self.assertTrue(all(v <= 0.0 for v in guide.eq_bands.values()))
 
         preset = export_easyeffects_preset(demo.peaks)
         self.assertIn("output", preset)
@@ -323,8 +407,6 @@ class TestRecommendationsAndExport(unittest.TestCase):
 class TestHeadlessGUI(unittest.TestCase):
     def test_mainwindow_demo_and_widgets(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        os.environ.setdefault("MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), f"room-sweep-mpl-{uid}"))
 
         from PyQt6.QtCore import Qt
         from PyQt6.QtWidgets import QApplication
@@ -335,24 +417,39 @@ class TestHeadlessGUI(unittest.TestCase):
         win.load_demo()
         self.assertEqual(win.meas_list.count(), 1)
         self.assertGreaterEqual(win.peaks_table.rowCount(), 2)
-        self.assertIn("Generic Monitors", win.guide_text.toPlainText())
-
-        # Switch profile combo to Edifier ConneX
-        win.profile_combo.setCurrentIndex(1)
-        self.assertIn("Edifier ConneX", win.guide_text.toPlainText())
+        self.assertIn("Speaker-Agnostic", win.guide_text.toPlainText())
 
         self.assertIn("Filter 1:", win.apo_preview.toPlainText())
         ee_preview = json.loads(win.ee_json_preview.toPlainText())
         self.assertEqual(ee_preview["output"]["blocklist"], [])
         self.assertEqual(ee_preview["output"]["equalizer#0"]["pitch-left"], 0.0)
 
-        # Overlay two measurements and compute average
+        # Verify dips table populates from a synthetic recording with a dip
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=3.5)
+        playback, inv_filter = generate_ess(cfg)
+        dip_sig = signal.sosfilt(
+            biquad_peaking_sos(140.0, -8.0, 4.0, cfg.sample_rate),
+            playback[:, 0].astype(np.float64),
+        )
+        dip_res = analyze_recording(dip_sig, inv_filter, cfg, label="DipRun")
+        win.add_measurement(dip_res)
+        self.assertGreaterEqual(win.dips_table.rowCount(), 1)
+
+        # Overlay two measurements and compute average (IR must be None, not copied)
         win.load_demo()
-        self.assertEqual(win.meas_list.count(), 2)
         win.meas_list.item(0).setCheckState(Qt.CheckState.Checked)
-        win.meas_list.item(1).setCheckState(Qt.CheckState.Checked)
+        win.meas_list.item(2).setCheckState(Qt.CheckState.Checked)
         win.compute_average()
-        self.assertEqual(win.meas_list.count(), 3)
+        self.assertEqual(win.meas_list.count(), 4)
+        self.assertIsNone(win._active_result.impulse_response)
+
+        # Max EQ dynamically filters detected peaks
+        win.meas_list.setCurrentRow(0)
+        win.max_eq_spin.setValue(120.0)
+        app.processEvents()
+        self.assertTrue(all(p.freq_hz <= 120.0 for p in win._active_result.peaks))
+        win.max_eq_spin.setValue(300.0)
+        app.processEvents()
 
         # Preset change must preserve user-calibrated output level
         win.level_spin.setValue(-22.0)
@@ -386,6 +483,7 @@ class TestHeadlessGUI(unittest.TestCase):
                 win.level_spin,
                 win.channel_combo,
                 win.smooth_combo,
+                win.max_eq_spin,
                 win.label_edit,
                 win.start_btn,
                 win.cancel_btn,

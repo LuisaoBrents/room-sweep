@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from typing import Literal
 
@@ -56,7 +56,6 @@ class ResonancePeak:
     note: str
     excess_db: float
     raw_db: float
-    bandwidth_hz: float
     q_factor: float
     suggested_gain_db: float
 
@@ -79,13 +78,13 @@ class MeasurementResult:
     mag_smooth_db: np.ndarray
     baseline_db: np.ndarray
     excess_db: np.ndarray
-    impulse_time_ms: np.ndarray
-    impulse_response: np.ndarray
     peaks: list[ResonancePeak]
     peak_input_dbfs: float
     clipped: bool
     snr_db: float
     latency_ms: float
+    impulse_time_ms: np.ndarray | None = None
+    impulse_response: np.ndarray | None = None
     warnings: list[str] = field(default_factory=list)
     dips: list[ResonanceDip] = field(default_factory=list)
 
@@ -111,10 +110,24 @@ def _build_fade_window(num_samples: int, sample_rate: int, fade_ms: float) -> np
     return win
 
 
-def generate_ess(config: SweepConfig) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Generate a Farina Exponential Sine Sweep, stereo playback buffer, and inverse filter.
+def _mono_to_stereo(mono: np.ndarray, channel: ChannelMode) -> np.ndarray:
+    """Route a mono float32 array into a stereo [N, 2] float32 buffer."""
+    mono_f32 = np.asarray(mono, dtype=np.float32)
+    stereo = np.zeros((len(mono_f32), 2), dtype=np.float32)
+    if channel == "left":
+        stereo[:, 0] = mono_f32
+    elif channel == "right":
+        stereo[:, 1] = mono_f32
+    else:
+        stereo[:, 0] = mono_f32
+        stereo[:, 1] = mono_f32
+    return stereo
 
-    Returns: (playback_stereo float32 [N, 2], sweep_mono float64 [M], inv_filter float64 [M]).
+
+def generate_ess(config: SweepConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a Farina Exponential Sine Sweep stereo playback buffer and inverse filter.
+
+    Returns: (playback_stereo float32 [N, 2], inv_filter float64 [M]).
     """
     config.validate()
     fs = config.sample_rate
@@ -149,16 +162,8 @@ def generate_ess(config: SweepConfig) -> tuple[np.ndarray, np.ndarray, np.ndarra
     trail = np.zeros(int(round(config.trail_silence_s * fs)), dtype=np.float64)
     mono_full = np.concatenate([lead, sweep_mono, trail])
 
-    playback = np.zeros((len(mono_full), 2), dtype=np.float32)
-    if config.channel == "left":
-        playback[:, 0] = mono_full.astype(np.float32)
-    elif config.channel == "right":
-        playback[:, 1] = mono_full.astype(np.float32)
-    else:
-        playback[:, 0] = mono_full.astype(np.float32)
-        playback[:, 1] = mono_full.astype(np.float32)
-
-    return playback, sweep_mono, inv_filter
+    playback = _mono_to_stereo(mono_full, config.channel)
+    return playback, inv_filter
 
 
 def deconvolve_impulse_response(
@@ -292,6 +297,46 @@ def _roi_bounds(freqs_log: np.ndarray, f_min: float, f_max: float) -> tuple[floa
     return lo, hi
 
 
+def _find_roi_extrema(
+    freqs_log: np.ndarray,
+    curve: np.ndarray,
+    f_min: float,
+    f_max: float,
+    min_height_db: float,
+    prominence_ratio: float,
+) -> list[tuple[int, float, float, float]]:
+    """Find peaks on a positive curve inside the edge-guarded ROI."""
+    lo, hi = _roi_bounds(freqs_log, f_min, f_max)
+    if hi <= lo:
+        return []
+
+    roi_indices = np.where((freqs_log >= lo) & (freqs_log <= hi))[0]
+    if len(roi_indices) < 5:
+        return []
+
+    if len(freqs_log) > 1:
+        step_oct = math.log2(float(freqs_log[-1]) / float(freqs_log[0])) / (len(freqs_log) - 1)
+        min_dist = max(3, int(round((1.0 / 6.0) / max(step_oct, 1e-6))))
+    else:
+        min_dist = 3
+
+    locs, _ = signal.find_peaks(
+        curve[roi_indices],
+        height=min_height_db,
+        prominence=min_height_db * prominence_ratio,
+        distance=min_dist,
+    )
+
+    extrema: list[tuple[int, float, float, float]] = []
+    for loc in locs:
+        global_idx = int(roi_indices[loc])
+        f0 = float(freqs_log[global_idx])
+        val = float(curve[global_idx])
+        bw = _estimate_bandwidth_hz(freqs_log, curve, global_idx)
+        extrema.append((global_idx, f0, val, bw))
+    return extrema
+
+
 def detect_resonances(
     freqs_log: np.ndarray,
     mag_smooth_db: np.ndarray,
@@ -307,36 +352,11 @@ def detect_resonances(
     baseline_db = np.asarray(baseline_db, dtype=np.float64)
     excess_full = mag_smooth_db - baseline_db
 
-    lo, hi = _roi_bounds(freqs_log, f_min, f_max)
-    if hi <= lo:
-        return []
-
-    roi_indices = np.where((freqs_log >= lo) & (freqs_log <= hi))[0]
-    if len(roi_indices) < 5:
-        return []
-
-    excess_roi = excess_full[roi_indices]
-
-    if len(freqs_log) > 1:
-        step_oct = math.log2(float(freqs_log[-1]) / float(freqs_log[0])) / (len(freqs_log) - 1)
-        min_dist = max(3, int(round((1.0 / 6.0) / max(step_oct, 1e-6))))
-    else:
-        min_dist = 3
-
-    peak_locs, _ = signal.find_peaks(
-        excess_roi,
-        height=min_prominence_db,
-        prominence=min_prominence_db * 0.6,
-        distance=min_dist,
-    )
-
     peaks: list[ResonancePeak] = []
-    for loc in peak_locs:
-        global_idx = int(roi_indices[loc])
-        f0 = float(freqs_log[global_idx])
-        excess_val = float(excess_full[global_idx])
+    for global_idx, f0, excess_val, bw in _find_roi_extrema(
+        freqs_log, excess_full, f_min, f_max, min_prominence_db, prominence_ratio=0.6
+    ):
         raw_val = float(mag_smooth_db[global_idx])
-        bw = _estimate_bandwidth_hz(freqs_log, excess_full, global_idx)
         q_factor = float(np.clip(f0 / bw, 1.2, 10.0))
         suggested_gain = -min(round(excess_val, 1), 12.0)
 
@@ -346,7 +366,6 @@ def detect_resonances(
                 note=freq_to_note(f0),
                 excess_db=round(excess_val, 2),
                 raw_db=round(raw_val, 2),
-                bandwidth_hz=round(bw, 1),
                 q_factor=round(q_factor, 2),
                 suggested_gain_db=round(suggested_gain, 1),
             )
@@ -371,35 +390,11 @@ def detect_dips(
     baseline_db = np.asarray(baseline_db, dtype=np.float64)
     neg_excess_full = baseline_db - mag_smooth_db
 
-    lo, hi = _roi_bounds(freqs_log, f_min, f_max)
-    if hi <= lo:
-        return []
-
-    roi_indices = np.where((freqs_log >= lo) & (freqs_log <= hi))[0]
-    if len(roi_indices) < 5:
-        return []
-
-    neg_excess_roi = neg_excess_full[roi_indices]
-    if len(freqs_log) > 1:
-        step_oct = math.log2(float(freqs_log[-1]) / float(freqs_log[0])) / (len(freqs_log) - 1)
-        min_dist = max(3, int(round((1.0 / 6.0) / max(step_oct, 1e-6))))
-    else:
-        min_dist = 3
-
-    dip_locs, _ = signal.find_peaks(
-        neg_excess_roi,
-        height=min_depth_db,
-        prominence=min_depth_db * 0.55,
-        distance=min_dist,
-    )
-
     dips: list[ResonanceDip] = []
-    for loc in dip_locs:
-        global_idx = int(roi_indices[loc])
-        f0 = float(freqs_log[global_idx])
-        depth_pos = float(neg_excess_full[global_idx])
+    for global_idx, f0, depth_pos, bw in _find_roi_extrema(
+        freqs_log, neg_excess_full, f_min, f_max, min_depth_db, prominence_ratio=0.55
+    ):
         raw_val = float(mag_smooth_db[global_idx])
-        bw = _estimate_bandwidth_hz(freqs_log, neg_excess_full, global_idx)
         dips.append(
             ResonanceDip(
                 freq_hz=round(f0, 1),
@@ -496,6 +491,28 @@ def format_curve_ascii(
     return "\n".join(lines)
 
 
+def _normalize_curves(
+    freqs_log: np.ndarray,
+    mag_raw_log: np.ndarray,
+    mag_smooth_log: np.ndarray,
+    baseline_log: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Shift raw, smoothed, and baseline curves by the same passband median offset."""
+    f_lo = float(freqs_log[0])
+    f_hi = float(freqs_log[-1])
+    ref_lo = max(f_lo * 1.5, 150.0)
+    ref_hi = min(f_hi * 0.85, 800.0)
+    ref_mask = (freqs_log >= ref_lo) & (freqs_log <= ref_hi)
+    if not np.any(ref_mask):
+        ref_mask = np.ones_like(freqs_log, dtype=bool)
+    offset = float(np.median(mag_smooth_log[ref_mask]))
+
+    mag_raw = mag_raw_log - offset
+    mag_smooth = mag_smooth_log - offset
+    baseline = baseline_log - offset
+    return mag_raw, mag_smooth, baseline, mag_smooth - baseline
+
+
 def _compute_log_response(
     ir: np.ndarray,
     config: SweepConfig,
@@ -519,18 +536,58 @@ def _compute_log_response(
     mag_smooth_log = np.interp(freqs_log, freqs_lin, smooth_lin_db)
     baseline_log = np.interp(freqs_log, freqs_lin, baseline_lin_db)
 
-    ref_lo = max(config.f_start * 1.5, 150.0)
-    ref_hi = min(config.f_end * 0.85, 800.0)
-    ref_mask = (freqs_log >= ref_lo) & (freqs_log <= ref_hi)
-    if not np.any(ref_mask):
-        ref_mask = np.ones_like(freqs_log, dtype=bool)
-    offset = float(np.median(mag_smooth_log[ref_mask]))
+    mag_raw, mag_smooth, baseline, excess = _normalize_curves(
+        freqs_log, mag_raw_log, mag_smooth_log, baseline_log
+    )
+    return freqs_log, mag_raw, mag_smooth, baseline, excess
 
-    mag_raw_log -= offset
-    mag_smooth_log -= offset
-    baseline_log -= offset
-    excess_log = mag_smooth_log - baseline_log
-    return freqs_log, mag_raw_log, mag_smooth_log, baseline_log, excess_log
+
+def reanalyze_measurement(
+    result: MeasurementResult,
+    smooth_fraction: float = 12.0,
+    analysis_f_min: float = 35.0,
+    analysis_f_max: float = 300.0,
+    min_prominence_db: float = 3.0,
+) -> MeasurementResult:
+    """Recompute smoothing, baseline, normalization, peaks, and dips cleanly."""
+    if result.impulse_response is not None:
+        freqs_log, mag_raw, mag_smooth, baseline, excess = _compute_log_response(
+            result.impulse_response, result.config, smooth_fraction=smooth_fraction
+        )
+    else:
+        freqs_log = result.freqs_hz
+        smooth_log = fractional_octave_smooth(freqs_log, result.mag_raw_db, smooth_fraction)
+        baseline_log = fractional_octave_smooth(freqs_log, result.mag_raw_db, 0.75)
+        mag_raw, mag_smooth, baseline, excess = _normalize_curves(
+            freqs_log, result.mag_raw_db, smooth_log, baseline_log
+        )
+
+    peaks = detect_resonances(
+        freqs_log,
+        mag_smooth,
+        baseline,
+        f_min=analysis_f_min,
+        f_max=analysis_f_max,
+        min_prominence_db=min_prominence_db,
+    )
+    dips = detect_dips(
+        freqs_log,
+        mag_smooth,
+        baseline,
+        f_min=analysis_f_min,
+        f_max=analysis_f_max,
+    )
+
+    return replace(
+        result,
+        freqs_hz=freqs_log,
+        mag_raw_db=mag_raw,
+        mag_smooth_db=mag_smooth,
+        baseline_db=baseline,
+        excess_db=excess,
+        peaks=peaks,
+        dips=dips,
+    )
 
 
 def analyze_recording(
@@ -622,6 +679,7 @@ def analyze_recording(
 def average_measurements(
     results: list[MeasurementResult],
     label: str = "Multipoint Average",
+    smooth_fraction: float = 12.0,
     analysis_f_min: float = 35.0,
     analysis_f_max: float = 300.0,
     min_prominence_db: float = 3.0,
@@ -637,36 +695,26 @@ def average_measurements(
 
     freqs_common = np.geomspace(f_lo, f_hi, 1200)
     raw_stack = np.vstack([np.interp(freqs_common, r.freqs_hz, r.mag_raw_db) for r in results])
-    smooth_stack = np.vstack([np.interp(freqs_common, r.freqs_hz, r.mag_smooth_db) for r in results])
-
     mag_raw_avg = np.mean(raw_stack, axis=0)
-    mag_smooth_avg = np.mean(smooth_stack, axis=0)
-    baseline_avg = fractional_octave_smooth(freqs_common, mag_smooth_avg, 0.75)
+    mag_smooth_log = fractional_octave_smooth(freqs_common, mag_raw_avg, smooth_fraction)
+    baseline_log = fractional_octave_smooth(freqs_common, mag_raw_avg, 0.75)
 
-    ref_lo = max(f_lo * 1.5, 150.0)
-    ref_hi = min(f_hi * 0.85, 800.0)
-    ref_mask = (freqs_common >= ref_lo) & (freqs_common <= ref_hi)
-    if not np.any(ref_mask):
-        ref_mask = np.ones_like(freqs_common, dtype=bool)
-    offset = float(np.median(mag_smooth_avg[ref_mask]))
-
-    mag_raw_avg -= offset
-    mag_smooth_avg -= offset
-    baseline_avg -= offset
-    excess_avg = mag_smooth_avg - baseline_avg
+    mag_raw, mag_smooth, baseline, excess = _normalize_curves(
+        freqs_common, mag_raw_avg, mag_smooth_log, baseline_log
+    )
 
     peaks = detect_resonances(
         freqs_common,
-        mag_smooth_avg,
-        baseline_avg,
+        mag_smooth,
+        baseline,
         f_min=analysis_f_min,
         f_max=analysis_f_max,
         min_prominence_db=min_prominence_db,
     )
     dips = detect_dips(
         freqs_common,
-        mag_smooth_avg,
-        baseline_avg,
+        mag_smooth,
+        baseline,
         f_min=analysis_f_min,
         f_max=analysis_f_max,
     )
@@ -688,12 +736,12 @@ def average_measurements(
         label=label,
         config=avg_cfg,
         freqs_hz=freqs_common,
-        mag_raw_db=mag_raw_avg,
-        mag_smooth_db=mag_smooth_avg,
-        baseline_db=baseline_avg,
-        excess_db=excess_avg,
-        impulse_time_ms=results[0].impulse_time_ms,
-        impulse_response=results[0].impulse_response,
+        mag_raw_db=mag_raw,
+        mag_smooth_db=mag_smooth,
+        baseline_db=baseline,
+        excess_db=excess,
+        impulse_time_ms=None,
+        impulse_response=None,
         peaks=peaks,
         dips=dips,
         peak_input_dbfs=max(r.peak_input_dbfs for r in results),
@@ -716,17 +764,8 @@ def generate_test_tone(
     t = np.arange(n, dtype=np.float64) / sample_rate
     amp = 10.0 ** (level_dbfs / 20.0)
     fade = _build_fade_window(n, sample_rate, 30.0)
-    mono = (amp * fade * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
-
-    stereo = np.zeros((n, 2), dtype=np.float32)
-    if channel == "left":
-        stereo[:, 0] = mono
-    elif channel == "right":
-        stereo[:, 1] = mono
-    else:
-        stereo[:, 0] = mono
-        stereo[:, 1] = mono
-    return stereo
+    mono = amp * fade * np.sin(2.0 * math.pi * freq_hz * t)
+    return _mono_to_stereo(mono, channel)
 
 
 def biquad_peaking_sos(freq_hz: float, gain_db: float, q: float, sample_rate: int) -> np.ndarray:
@@ -754,11 +793,11 @@ def generate_synthetic_demo(
     if config is None:
         config = SweepConfig()
 
-    playback, _, inv_filter = generate_ess(config)
+    playback, inv_filter = generate_ess(config)
     fs = config.sample_rate
     rng = np.random.default_rng(42)
 
-    mono_in = playback[:, 0].astype(np.float64)
+    mono_in = (playback[:, 1] if config.channel == "right" else playback[:, 0]).astype(np.float64)
     delay_samples = int(round(0.032 * fs))
     sig = np.concatenate([np.zeros(delay_samples), mono_in])
 

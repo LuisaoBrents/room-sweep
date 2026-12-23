@@ -22,10 +22,11 @@ htmlcov/
 .coverage
 
 # Local exports & temporary files
-*.wav
-*.csv
-*.json
 room_sweep_*.wav
+room-sweep-*.csv
+room-sweep-*.json
+room-curve*.csv
+room-eq*.json
 
 # Editor / OS metadata
 .vscode/

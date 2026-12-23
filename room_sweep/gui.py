@@ -3,31 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
-import os
 from pathlib import Path
 import sys
-import tempfile
 import threading
-
-# Ensure matplotlib has a writable config/cache directory before importing it.
-_default_mpl = Path.home() / ".config" / "matplotlib"
-if "MPLCONFIGDIR" not in os.environ:
-    try:
-        _default_mpl.mkdir(parents=True, exist_ok=True)
-        if not os.access(_default_mpl, os.W_OK):
-            raise PermissionError
-    except OSError:
-        uid = os.getuid() if hasattr(os, "getuid") else 0
-        os.environ["MPLCONFIGDIR"] = os.path.join(tempfile.gettempdir(), f"room-sweep-mpl-{uid}")
-
-import matplotlib
-
-matplotlib.use("QtAgg")
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
-from matplotlib.figure import Figure
-from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
-import numpy as np
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
@@ -73,14 +51,18 @@ from .dsp import (
     SweepConfig,
     analyze_recording,
     average_measurements,
-    detect_dips,
-    detect_resonances,
-    fractional_octave_smooth,
     generate_ess,
     generate_synthetic_demo,
+    reanalyze_measurement,
+)
+from .plotting import (
+    PlotTabWidget,
+    draw_empty_plots,
+    plot_frequency_response,
+    plot_impulse_response,
+    plot_resonance_excess,
 )
 from .recommendations import (
-    TuningProfile,
     build_room_tuning_guide,
     default_easyeffects_output_dir,
     export_easyeffects_preset,
@@ -243,18 +225,6 @@ _PRESETS: dict[str, tuple[float, float, float]] = {
     "Custom": (25.0, 1000.0, 6.0),
 }
 
-_GUIDE_BAND_MARKERS = (62, 125, 250, 500, 1000, 2000, 4000)
-_FREQ_TICKS = [20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 2000, 4000, 8000, 10000, 20000]
-_MAJOR_FREQ_TICKS = [25, 50, 100, 200, 500, 1000, 2000, 4000, 10000]
-
-
-def _format_freq_tick(val: float, _pos: int) -> str:
-    if val >= 1000:
-        if val % 1000 == 0:
-            return f"{int(val // 1000)}k"
-        return f"{val / 1000:.1f}k"
-    return f"{int(round(val))}"
-
 
 def _configure_combo(combo: QComboBox, min_chars: int = 10) -> None:
     combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -305,6 +275,7 @@ class SweepWorker(QThread):
         source: str,
         label: str,
         smooth_fraction: float,
+        max_eq_freq: float,
     ) -> None:
         super().__init__()
         self.config = config
@@ -312,6 +283,7 @@ class SweepWorker(QThread):
         self.source = source
         self.label = label
         self.smooth_fraction = smooth_fraction
+        self.max_eq_freq = max_eq_freq
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -319,7 +291,7 @@ class SweepWorker(QThread):
 
     def run(self) -> None:
         try:
-            playback, _, inv_filter = generate_ess(self.config)
+            playback, inv_filter = generate_ess(self.config)
             rec = run_sweep_capture(
                 playback_stereo=playback,
                 sample_rate=self.config.sample_rate,
@@ -335,55 +307,13 @@ class SweepWorker(QThread):
                 config=self.config,
                 label=self.label,
                 smooth_fraction=self.smooth_fraction,
+                analysis_f_max=self.max_eq_freq,
             )
             self.finished_result.emit(result)
         except InterruptedError:
             self.cancelled.emit()
         except Exception as exc:
             self.failed.emit(str(exc))
-
-
-class DarkPlotCanvas(FigureCanvasQTAgg):
-    def __init__(self, width: float = 6.0, height: float = 3.8) -> None:
-        self.fig = Figure(figsize=(width, height), dpi=100, facecolor="#16181d")
-        self.ax = self.fig.add_subplot(111)
-        super().__init__(self.fig)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._style_axes()
-
-    def _style_axes(self, log_freq: bool = False, f_lo: float = 25.0, f_hi: float = 1000.0) -> None:
-        self.ax.set_facecolor("#1b1f27")
-        self.ax.tick_params(colors="#cbd5e1", labelsize=8)
-        for spine in self.ax.spines.values():
-            spine.set_color("#323846")
-        self.ax.xaxis.label.set_color("#e6e9ef")
-        self.ax.yaxis.label.set_color("#e6e9ef")
-        self.ax.title.set_color("#e6e9ef")
-        self.ax.grid(True, which="major", color="#323a48", linestyle="-", linewidth=0.6)
-        self.ax.grid(True, which="minor", color="#252a35", linestyle=":", linewidth=0.5)
-        if log_freq:
-            major = [t for t in _MAJOR_FREQ_TICKS if f_lo <= t <= f_hi]
-            if not major:
-                major = [t for t in _FREQ_TICKS if f_lo <= t <= f_hi]
-            if major:
-                self.ax.xaxis.set_major_locator(FixedLocator(major))
-                self.ax.xaxis.set_major_formatter(FuncFormatter(_format_freq_tick))
-                self.ax.xaxis.set_minor_formatter(NullFormatter())
-
-
-class PlotTabWidget(QWidget):
-    """Bundles a DarkPlotCanvas with its Matplotlib zoom/pan/save toolbar."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        self.canvas = DarkPlotCanvas()
-        self.toolbar = NavigationToolbar2QT(self.canvas, self)
-        self.toolbar.setIconSize(self.toolbar.iconSize() * 0.8)
-        layout.addWidget(self.toolbar)
-        layout.addWidget(self.canvas, stretch=1)
 
 
 class MainWindow(QMainWindow):
@@ -526,8 +456,15 @@ class MainWindow(QMainWindow):
         self.smooth_combo.addItem("1/6 octave (smooth)", 6.0)
         self.smooth_combo.addItem("1/3 octave (wide)", 3.0)
         self.smooth_combo.setCurrentIndex(1)
-        self.smooth_combo.currentIndexChanged.connect(self._on_smoothing_changed)
+        self.smooth_combo.currentIndexChanged.connect(self._on_analysis_params_changed)
         cfg_form.addRow("Smooth:", self.smooth_combo)
+
+        self.max_eq_spin = _make_spinbox(80.0, 20000.0, 300.0, " Hz", step=50.0, decimals=0)
+        self.max_eq_spin.setToolTip(
+            "Upper frequency bound for automatic peak/dip detection (<= 300 Hz recommended for uncalibrated mics)."
+        )
+        self.max_eq_spin.valueChanged.connect(self._on_analysis_params_changed)
+        cfg_form.addRow("Max EQ:", self.max_eq_spin)
         left_layout.addWidget(cfg_box)
 
         # Execution controls
@@ -662,19 +599,40 @@ class MainWindow(QMainWindow):
         peaks_layout.addLayout(stop_row)
         self.info_tabs.addTab(peaks_widget, "Detected Peaks")
 
-        # Tab 2: Speaker tuning guide (generic & Edifier ConneX)
+        # Tab 2: Detected dips / nulls
+        dips_widget = QWidget()
+        dips_layout = QVBoxLayout(dips_widget)
+        dips_layout.setContentsMargins(6, 6, 6, 6)
+        dips_layout.setSpacing(6)
+        dips_warn = QLabel(
+            "Do NOT boost narrow dips/nulls — they are usually room/desk phase cancellations (SBIR). "
+            "Adjust speaker or mic placement instead."
+        )
+        dips_warn.setWordWrap(True)
+        dips_warn.setStyleSheet(
+            "background-color: #451a03; border: 1px solid #d97706; border-radius: 4px; padding: 5px; color: #fde68a; font-size: 12px;"
+        )
+        dips_layout.addWidget(dips_warn)
+
+        self.dips_table = QTableWidget(0, 4)
+        self.dips_table.setHorizontalHeaderLabels(["Hz", "Note", "Depth (dB)", "Width (Hz)"])
+        self.dips_table.setAlternatingRowColors(True)
+        self.dips_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        dv_header = self.dips_table.verticalHeader()
+        if dv_header is not None:
+            dv_header.setVisible(False)
+            dv_header.setDefaultSectionSize(30)
+        dh_header = self.dips_table.horizontalHeader()
+        if dh_header is not None:
+            dh_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        dips_layout.addWidget(self.dips_table)
+        self.info_tabs.addTab(dips_widget, "Dips / Nulls")
+
+        # Tab 3: Speaker-agnostic tuning guide
         guide_widget = QWidget()
         guide_layout = QVBoxLayout(guide_widget)
         guide_layout.setContentsMargins(6, 6, 6, 6)
         guide_layout.setSpacing(6)
-        profile_row = QHBoxLayout()
-        profile_row.addWidget(QLabel("Speaker profile:"))
-        self.profile_combo = QComboBox()
-        self.profile_combo.addItem("Generic Monitors (10-band EQ)", "generic")
-        self.profile_combo.addItem("Edifier ConneX (9-band EQ)", "edifier_connex")
-        self.profile_combo.currentIndexChanged.connect(self._refresh_guide_text)
-        profile_row.addWidget(self.profile_combo, stretch=1)
-        guide_layout.addLayout(profile_row)
 
         self.guide_text = QPlainTextEdit()
         self.guide_text.setReadOnly(True)
@@ -768,10 +726,6 @@ class MainWindow(QMainWindow):
     def _current_source(self) -> str:
         return str(self.source_combo.currentData() or "@DEFAULT_SOURCE@")
 
-    def _current_profile(self) -> TuningProfile:
-        val = self.profile_combo.currentData()
-        return "edifier_connex" if val == "edifier_connex" else "generic"
-
     def _set_vu_color(self, hex_color: str) -> None:
         self.vu_bar.setStyleSheet(
             f"QProgressBar::chunk {{ background-color: {hex_color}; border-radius: 3px; }}"
@@ -823,37 +777,29 @@ class MainWindow(QMainWindow):
             self.preset_combo.setCurrentText("Custom")
             self.preset_combo.blockSignals(False)
 
-    def _on_smoothing_changed(self) -> None:
+    def _on_analysis_params_changed(self) -> None:
         if self._active_result is None:
             return
         res = self._active_result
         fraction = float(self.smooth_combo.currentData() or 12.0)
+        max_eq = float(self.max_eq_spin.value())
 
-        smooth = fractional_octave_smooth(res.freqs_hz, res.mag_raw_db, fraction)
-        baseline = fractional_octave_smooth(res.freqs_hz, res.mag_raw_db, 0.75)
-
-        ref_lo = max(float(res.freqs_hz[0]) * 1.5, 150.0)
-        ref_hi = min(float(res.freqs_hz[-1]) * 0.85, 800.0)
-        ref_mask = (res.freqs_hz >= ref_lo) & (res.freqs_hz <= ref_hi)
-        if not np.any(ref_mask):
-            ref_mask = np.ones_like(res.freqs_hz, dtype=bool)
-        offset = float(np.median(smooth[ref_mask]))
-
-        res.mag_smooth_db = smooth - offset
-        res.baseline_db = baseline - offset
-        res.excess_db = res.mag_smooth_db - res.baseline_db
-        res.peaks = detect_resonances(res.freqs_hz, res.mag_smooth_db, res.baseline_db)
-        res.dips = detect_dips(res.freqs_hz, res.mag_smooth_db, res.baseline_db)
+        updated = reanalyze_measurement(
+            res,
+            smooth_fraction=fraction,
+            analysis_f_max=max_eq,
+        )
 
         row = self._find_measurement_row(res)
         if row is not None:
+            self._measurements[row] = updated
             item = self.meas_list.item(row)
             if item is not None:
                 self.meas_list.blockSignals(True)
-                item.setText(f"{res.label}  [{len(res.peaks)} peaks]")
+                item.setText(f"{updated.label}  [{len(updated.peaks)} peaks]")
                 self.meas_list.blockSignals(False)
 
-        self._display_result(res)
+        self._display_result(updated)
 
     def _find_measurement_row(self, target: MeasurementResult) -> int | None:
         for idx, item in enumerate(self._measurements):
@@ -891,6 +837,7 @@ class MainWindow(QMainWindow):
         custom_label = self.label_edit.text().strip()
         label = custom_label if custom_label else f"Sweep #{self._sweep_counter} ({ch_label})"
         smooth = float(self.smooth_combo.currentData() or 12.0)
+        max_eq = float(self.max_eq_spin.value())
 
         self._worker = SweepWorker(
             config=cfg,
@@ -898,6 +845,7 @@ class MainWindow(QMainWindow):
             source=self._current_source(),
             label=label,
             smooth_fraction=smooth,
+            max_eq_freq=max_eq,
         )
         self._worker.progress.connect(self.progress_bar.setValue)
         self._worker.mic_level.connect(self._update_vu_meter)
@@ -940,7 +888,12 @@ class MainWindow(QMainWindow):
 
     def load_demo(self) -> None:
         smooth = float(self.smooth_combo.currentData() or 12.0)
-        demo = generate_synthetic_demo(self._current_config(), smooth_fraction=smooth)
+        max_eq = float(self.max_eq_spin.value())
+        demo = generate_synthetic_demo(
+            self._current_config(),
+            smooth_fraction=smooth,
+            max_eq_freq=max_eq,
+        )
         self.add_measurement(demo)
 
     def add_measurement(self, result: MeasurementResult) -> None:
@@ -960,8 +913,9 @@ class MainWindow(QMainWindow):
 
     def _on_measurement_check_changed(self, _item: QListWidgetItem) -> None:
         if self._active_result is not None:
-            self._plot_fr(self._active_result)
-            self._plot_excess(self._active_result)
+            overlays = self._checked_overlays(self._active_result)
+            plot_frequency_response(self.fr_canvas, self._active_result, overlays)
+            plot_resonance_excess(self.excess_canvas, self._active_result, overlays)
 
     def _checked_overlays(self, active: MeasurementResult) -> list[MeasurementResult]:
         overlays: list[MeasurementResult] = []
@@ -987,7 +941,12 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            avg = average_measurements(selected, label=f"Average ({len(selected)} runs)")
+            avg = average_measurements(
+                selected,
+                label=f"Average ({len(selected)} runs)",
+                smooth_fraction=float(self.smooth_combo.currentData() or 12.0),
+                analysis_f_max=float(self.max_eq_spin.value()),
+            )
         except ValueError as exc:
             QMessageBox.warning(self, "Multipoint Average", str(exc))
             return
@@ -1007,6 +966,7 @@ class MainWindow(QMainWindow):
             self._active_result = None
             self._draw_empty_plots()
             self._clear_peaks_table()
+            self._clear_dips_table()
             self.guide_text.clear()
             self.apo_preview.clear()
             self.ee_json_preview.clear()
@@ -1031,9 +991,8 @@ class MainWindow(QMainWindow):
             self._active_result.peaks,
             self._active_result.freqs_hz,
             self._active_result.excess_db,
-            profile=self._current_profile(),
         )
-        self.guide_text.setPlainText(guide["summary"])
+        self.guide_text.setPlainText(guide.summary)
 
     def _display_result(self, result: MeasurementResult) -> None:
         self._active_result = result
@@ -1041,17 +1000,19 @@ class MainWindow(QMainWindow):
         status = (
             f"{result.label} | Mic peak: {result.peak_input_dbfs:.1f} dBFS | "
             f"SNR: {result.snr_db:.1f} dB | Latency: {result.latency_ms:.1f} ms | "
-            f"Peaks: {len(result.peaks)}"
+            f"Peaks: {len(result.peaks)} | Dips: {len(result.dips)}"
         )
         if result.warnings:
             self._set_banner(f"{status}\n! " + " | ".join(result.warnings), "warn")
         else:
             self._set_banner(status, "info")
 
-        self._plot_fr(result)
-        self._plot_excess(result)
-        self._plot_ir(result)
+        overlays = self._checked_overlays(result)
+        plot_frequency_response(self.fr_canvas, result, overlays)
+        plot_resonance_excess(self.excess_canvas, result, overlays)
+        plot_impulse_response(self.ir_canvas, result)
         self._fill_peaks_table(result)
+        self._fill_dips_table(result)
         self._refresh_guide_text()
 
         self.apo_preview.setPlainText(export_equalizer_apo_text(result.peaks))
@@ -1060,156 +1021,27 @@ class MainWindow(QMainWindow):
         )
 
     def _draw_empty_plots(self) -> None:
-        for canvas, title, xlabel, ylabel in (
-            (self.fr_canvas, "Frequency Response", "Frequency (Hz)", "Relative magnitude (dB)"),
-            (self.excess_canvas, "Resonance Excess (Δ dB)", "Frequency (Hz)", "Excess (dB)"),
-            (self.ir_canvas, "Impulse Response", "Time (ms)", "Normalized amplitude"),
-        ):
-            canvas.ax.clear()
-            canvas._style_axes()
-            canvas.ax.set_title(title, fontsize=10)
-            canvas.ax.set_xlabel(xlabel, fontsize=9)
-            canvas.ax.set_ylabel(ylabel, fontsize=9)
-            canvas.fig.tight_layout()
-            canvas.draw_idle()
+        draw_empty_plots(self.fr_canvas, self.excess_canvas, self.ir_canvas)
 
-    def _plot_fr(self, result: MeasurementResult) -> None:
-        f_lo = float(result.freqs_hz[0])
-        f_hi = float(result.freqs_hz[-1])
-        ax = self.fr_canvas.ax
-        ax.clear()
-        ax.set_xscale("log")
-        ax.plot(result.freqs_hz, result.mag_raw_db, color="#475569", linewidth=0.7, alpha=0.5, label="Raw")
-        ax.plot(result.freqs_hz, result.mag_smooth_db, color="#38bdf8", linewidth=2.0, label=result.label)
-        ax.plot(result.freqs_hz, result.baseline_db, color="#a78bfa", linestyle="--", linewidth=1.2, label="Baseline")
+    def _clear_dips_table(self) -> None:
+        self.dips_table.clearContents()
+        self.dips_table.setRowCount(0)
 
-        all_smooth = [result.mag_smooth_db]
-        overlay_colors = ["#22c55e", "#f472b6", "#facc15", "#2dd4bf", "#c084fc"]
-        for i, other in enumerate(self._checked_overlays(result)):
-            ax.plot(
-                other.freqs_hz,
-                other.mag_smooth_db,
-                color=overlay_colors[i % len(overlay_colors)],
-                linewidth=1.5,
-                alpha=0.85,
-                label=f"{other.label} (compare)",
-            )
-            all_smooth.append(other.mag_smooth_db)
-
-        lo_val = float(min(np.min(arr) for arr in all_smooth))
-        hi_val = float(max(np.max(arr) for arr in all_smooth))
-        y_min = max(-35.0, min(-18.0, math.floor(lo_val) - 4.0))
-        y_max = min(30.0, max(18.0, math.ceil(hi_val) + 6.0))
-
-        xaxis_tf = ax.get_xaxis_transform()
-        for b in _GUIDE_BAND_MARKERS:
-            if f_lo <= b <= f_hi:
-                ax.axvline(b, color="#334155", linestyle=":", linewidth=0.9)
-                ax.text(
-                    b,
-                    0.98,
-                    f"{b}Hz" if b < 1000 else f"{b // 1000}k",
-                    transform=xaxis_tf,
-                    color="#94a3b8",
-                    fontsize=7,
-                    ha="center",
-                    va="top",
-                )
-
-        for peak in result.peaks:
-            ax.scatter([peak.freq_hz], [peak.raw_db], color="#f97316", s=46, zorder=5)
-            ax.annotate(
-                f"{peak.freq_hz:.0f} Hz ({peak.note})\n+{peak.excess_db:.1f} dB",
-                xy=(peak.freq_hz, peak.raw_db),
-                xytext=(0, 8),
-                textcoords="offset points",
-                color="#fdba74",
-                fontsize=7.5,
-                ha="center",
-            )
-
-        ax.set_xlim(f_lo, f_hi)
-        ax.set_ylim(y_min, y_max)
-        self.fr_canvas._style_axes(log_freq=True, f_lo=f_lo, f_hi=f_hi)
-        ax.set_title(f"Frequency Response — {result.label}", fontsize=10)
-        ax.set_xlabel("Frequency (Hz)", fontsize=9)
-        ax.set_ylabel("Relative magnitude (dB)", fontsize=9)
-        ax.legend(
-            loc="lower left",
-            facecolor="#1b1f27",
-            edgecolor="#323846",
-            labelcolor="#e6e9ef",
-            fontsize=8,
-        )
-        self.fr_canvas.fig.tight_layout()
-        self.fr_canvas.draw_idle()
-
-    def _plot_excess(self, result: MeasurementResult) -> None:
-        f_lo = float(result.freqs_hz[0])
-        f_hi = float(result.freqs_hz[-1])
-        ax = self.excess_canvas.ax
-        ax.clear()
-        ax.set_xscale("log")
-        ax.plot(result.freqs_hz, result.excess_db, color="#fb923c", linewidth=1.8, label=result.label)
-        ax.axhline(0.0, color="#64748b", linewidth=0.9)
-        ax.axhline(3.0, color="#eab308", linestyle="--", linewidth=0.9, label="+3 dB threshold")
-        ax.fill_between(
-            result.freqs_hz,
-            0.0,
-            result.excess_db,
-            where=(result.excess_db > 0),
-            color="#f97316",
-            alpha=0.25,
-        )
-        overlay_colors = ["#22c55e", "#f472b6", "#facc15", "#2dd4bf", "#c084fc"]
-        max_exc = float(np.max(result.excess_db))
-        min_exc = float(np.min(result.excess_db))
-        for i, other in enumerate(self._checked_overlays(result)):
-            ax.plot(
-                other.freqs_hz,
-                other.excess_db,
-                color=overlay_colors[i % len(overlay_colors)],
-                linewidth=1.4,
-                alpha=0.85,
-                label=f"{other.label} (compare)",
-            )
-            max_exc = max(max_exc, float(np.max(other.excess_db)))
-            min_exc = min(min_exc, float(np.min(other.excess_db)))
-        for peak in result.peaks:
-            ax.scatter([peak.freq_hz], [peak.excess_db], color="#ef4444", s=42, zorder=5)
-            ax.annotate(
-                f"{peak.freq_hz:.1f} Hz",
-                xy=(peak.freq_hz, peak.excess_db),
-                xytext=(0, 8),
-                textcoords="offset points",
-                color="#fecaca",
-                fontsize=7.5,
-                ha="center",
-            )
-        ax.set_xlim(f_lo, f_hi)
-        ax.set_ylim(min(-8.0, math.floor(min_exc) - 2.0), max(10.0, math.ceil(max_exc) + 3.0))
-        self.excess_canvas._style_axes(log_freq=True, f_lo=f_lo, f_hi=f_hi)
-        ax.set_title("Resonance Excess (Smoothed − Baseline)", fontsize=10)
-        ax.set_xlabel("Frequency (Hz)", fontsize=9)
-        ax.set_ylabel("Excess (dB)", fontsize=9)
-        ax.legend(facecolor="#1b1f27", edgecolor="#323846", labelcolor="#e6e9ef", fontsize=8)
-        self.excess_canvas.fig.tight_layout()
-        self.excess_canvas.draw_idle()
-
-    def _plot_ir(self, result: MeasurementResult) -> None:
-        ax = self.ir_canvas.ax
-        ax.clear()
-        peak_amp = float(np.max(np.abs(result.impulse_response))) or 1.0
-        ir_norm = result.impulse_response / peak_amp
-        ax.plot(result.impulse_time_ms, ir_norm, color="#34d399", linewidth=1.0)
-        ax.axvline(0.0, color="#64748b", linestyle="--", linewidth=0.8)
-        ax.set_ylim(-1.1, 1.1)
-        self.ir_canvas._style_axes(log_freq=False)
-        ax.set_title(f"Impulse Response (latency {result.latency_ms:.1f} ms)", fontsize=10)
-        ax.set_xlabel("Time (ms)", fontsize=9)
-        ax.set_ylabel("Normalized amplitude", fontsize=9)
-        self.ir_canvas.fig.tight_layout()
-        self.ir_canvas.draw_idle()
+    def _fill_dips_table(self, result: MeasurementResult) -> None:
+        self._clear_dips_table()
+        self.dips_table.setRowCount(len(result.dips))
+        for row, dip in enumerate(result.dips):
+            vals = [
+                f"{dip.freq_hz:.1f}",
+                dip.note,
+                f"{dip.depth_db:+.1f}",
+                f"{dip.bandwidth_hz:.1f}",
+            ]
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.dips_table.setItem(row, col, item)
 
     def _clear_peaks_table(self) -> None:
         # Immediately hide and detach cell widgets to prevent ghost overlays at (0, 0).
@@ -1245,41 +1077,35 @@ class MainWindow(QMainWindow):
             btn.clicked.connect(lambda _, f=peak.freq_hz: self._play_peak_tone(f))
             self.peaks_table.setCellWidget(row, 5, btn)
 
-    def _test_output_tone(self) -> None:
-        ch: ChannelMode = self.channel_combo.currentData() or "both"
-        level = float(self.level_spin.value())
-        try:
-            self._tone_player.play(
-                freq_hz=440.0,
-                duration_s=2.0,
-                level_dbfs=level,
-                sink=self._current_sink(),
-                channel=ch,
-            )
-            self._set_banner(
-                f"Playing 440 Hz test tone ({level:.1f} dBFS) on output: {self.sink_combo.currentText()}",
-                "info",
-            )
-        except Exception as exc:
-            QMessageBox.warning(self, "Output Test", f"Failed to play test tone: {exc}")
-
-    def _play_peak_tone(self, freq_hz: float) -> None:
+    def _play_tone(
+        self,
+        freq_hz: float,
+        duration_s: float,
+        banner_prefix: str,
+        error_title: str,
+    ) -> None:
         ch: ChannelMode = self.channel_combo.currentData() or "both"
         level = float(self.level_spin.value())
         try:
             self._tone_player.play(
                 freq_hz=freq_hz,
-                duration_s=2.5,
+                duration_s=duration_s,
                 level_dbfs=level,
                 sink=self._current_sink(),
                 channel=ch,
             )
             self._set_banner(
-                f"Auditioning {freq_hz:.1f} Hz ({level:.1f} dBFS) on output: {self.sink_combo.currentText()}",
+                f"{banner_prefix} ({level:.1f} dBFS) on output: {self.sink_combo.currentText()}",
                 "info",
             )
         except Exception as exc:
-            QMessageBox.warning(self, "Tone Audition", f"Failed to play tone: {exc}")
+            QMessageBox.warning(self, error_title, f"Failed to play tone: {exc}")
+
+    def _test_output_tone(self) -> None:
+        self._play_tone(440.0, 2.0, "Playing 440 Hz test tone", "Output Test")
+
+    def _play_peak_tone(self, freq_hz: float) -> None:
+        self._play_tone(freq_hz, 2.5, f"Auditioning {freq_hz:.1f} Hz", "Tone Audition")
 
     def _preset_filename(self) -> str:
         raw = self.ee_preset_name_edit.text().strip() or "room-sweep-eq"
@@ -1330,23 +1156,20 @@ class MainWindow(QMainWindow):
         saved = save_easyeffects_preset(self._active_result.peaks, path)
         QMessageBox.information(self, "Preset Saved", f"Preset saved to:\n{saved}")
 
-    def copy_apo_to_clipboard(self) -> None:
-        text = self.apo_preview.toPlainText()
+    def _copy_widget_text(self, widget: QPlainTextEdit, banner_msg: str) -> None:
+        text = widget.toPlainText()
         if not text:
             return
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text)
-            self._set_banner("Equalizer APO filters copied to clipboard.", "info")
+            self._set_banner(banner_msg, "info")
+
+    def copy_apo_to_clipboard(self) -> None:
+        self._copy_widget_text(self.apo_preview, "Equalizer APO filters copied to clipboard.")
 
     def copy_json_to_clipboard(self) -> None:
-        text = self.ee_json_preview.toPlainText()
-        if not text:
-            return
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(text)
-            self._set_banner("EasyEffects JSON preset copied to clipboard.", "info")
+        self._copy_widget_text(self.ee_json_preview, "EasyEffects JSON preset copied to clipboard.")
 
     def save_csv_dialog(self) -> None:
         if self._active_result is None:

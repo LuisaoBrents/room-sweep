@@ -18,7 +18,7 @@ Play an exponential sine sweep, capture your room's response, see the exact freq
 - **Resonance peak & dip detection** with musical note mapping, half-gain `Q` factor, and cut-only gain suggestions
 - **Multipoint averaging & visual A/B overlay** to separate real room modes from single-position phase nulls
 - **Built-in tone auditioning** (`Play Tone` / `--test-tone`) to confirm suspect frequencies by ear before cutting
-- **Speaker-agnostic tuning guide** (generic 10-band EQ + optional **Edifier ConneX** 9-band profile)
+- **Speaker-agnostic tuning guide** (placement observations + generic 10-band EQ approximation)
 - **One-click EasyEffects preset install** (compatible with EasyEffects 8.x and 7.x), plus Equalizer APO text & CSV export
 - **Full CLI support** with ASCII frequency-response curves and linearity metrics (`spread`, `σ`)
 
@@ -120,8 +120,8 @@ Recommended workflow:
 2. Start with speakers set neutral (bass trims at `0 dB`).
 3. Measure 3 nearby spots at ear height (e.g., center, ~15 cm left, ~15 cm right) using the optional **Label** field.
 4. Check multiple runs in **Saved Measurements** to overlay them visually, then click **Average Selected**.
-5. Click **Play Tone** next to each detected peak to confirm it by ear.
-6. Check **Speaker Tuning Guide** (*Generic Monitors* or *Edifier ConneX*) or click **Install in EasyEffects** in the **Export EQ** tab.
+5. Click **Play Tone** next to each detected peak to confirm it by ear, and inspect the **Dips / Nulls** tab (do not boost narrow phase cancellations).
+6. Review **Speaker Tuning Guide** or click **Install in EasyEffects** in the **Export EQ** tab.
 
 ### Command Line (CLI)
 ```bash
@@ -138,9 +138,6 @@ Recommended workflow:
 # Live sweep with 1/12-octave ASCII curve, CSV, and EasyEffects export
 ./run.sh --sweep --level -22 --f-start 25 --f-end 1000 --duration 6 \
   --full-curve --export-csv ~/room-curve.csv --export-easyeffects ~/room-eq.json
-
-# Use the Edifier ConneX 9-band guide profile
-./run.sh --sweep --profile edifier-connex --f-start 25 --f-end 400
 ```
 
 Useful flags:
@@ -149,8 +146,7 @@ Useful flags:
 - `--level` — Output level in dBFS (default: `-18`).
 - `--channel {both,left,right}` — Playback channel (default: `both`).
 - `--smooth N` — Fractional-octave smoothing denominator (e.g., `24`, `12`, `6`, `3`; default: `12`).
-- `--max-eq-freq HZ` — Upper limit for automatic peak/dip detection (default: `300`).
-- `--profile {generic,edifier-connex}` — Tuning guide profile (default: `generic`).
+- `--max-eq-freq HZ` — Upper limit for automatic peak/dip detection (default: `300`, also configurable via **Max EQ** in the GUI).
 - `--full-curve` — Print 1/12-octave ASCII curve in the terminal (default is 1/3-octave).
 - `--export-csv PATH` / `--export-easyeffects PATH` — Export full data or EasyEffects JSON preset.
 
@@ -191,14 +187,15 @@ room-sweep/
 │   └── ci.yml                   # GitHub Actions lint, install, headless GUI & CLI CI
 ├── LICENSE
 ├── pyproject.toml
-├── run.sh                       # Convenience launcher (sets writable MPLCONFIGDIR)
+├── run.sh                       # Convenience launcher (preserves caller cwd)
 ├── room_sweep/
 │   ├── __init__.py
 │   ├── __main__.py              # CLI & GUI entry point
 │   ├── dsp.py                   # ESS generation, deconvolution, smoothing, peaks/dips, ASCII curve
-│   ├── recommendations.py       # Generic & Edifier ConneX guides + EasyEffects/APO/CSV exporters
+│   ├── recommendations.py       # Speaker-agnostic tuning guide + EasyEffects/APO/CSV exporters
 │   ├── audio_io.py              # PipeWire/PulseAudio wrapper (pactl, pw-play/paplay, parec)
-│   └── gui.py                   # PyQt6 dark-theme GUI with Matplotlib plots
+│   ├── plotting.py              # Dark-theme Matplotlib canvases & curve rendering helpers
+│   └── gui.py                   # PyQt6 dark-theme GUI
 └── tests/
     └── test_dsp_and_export.py   # DSP, export, CLI, and headless GUI layout tests
 ```

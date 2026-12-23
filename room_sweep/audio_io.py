@@ -24,7 +24,6 @@ class AudioDevice:
     name: str
     description: str
     is_default: bool = False
-    is_monitor: bool = False
 
     def display_label(self) -> str:
         prefix = "★ " if self.is_default else ""
@@ -75,61 +74,14 @@ def _get_default_device(kind: str) -> str:
     return out.strip() if out else ""
 
 
-def list_sinks() -> list[AudioDevice]:
-    """List output sinks via pactl."""
-    default_name = _get_default_device("sink")
-    raw_json = _run_pactl(["-f", "json", "list", "sinks"])
-    if raw_json:
-        try:
-            items = json.loads(raw_json)
-            devices = [
-                AudioDevice(
-                    name=item["name"],
-                    description=item.get("description") or item["name"],
-                    is_default=(item["name"] == default_name),
-                    is_monitor=False,
-                )
-                for item in items
-                if "name" in item
-            ]
-            if devices:
-                devices.sort(key=lambda d: (not d.is_default, d.description.lower()))
-                return devices
-        except (json.JSONDecodeError, TypeError, KeyError):
-            pass
-
-    short = _run_pactl(["list", "short", "sinks"])
-    if short:
-        devices = []
-        for line in short.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 2:
-                name = parts[1].strip()
-                devices.append(
-                    AudioDevice(
-                        name=name,
-                        description=name,
-                        is_default=(name == default_name),
-                        is_monitor=False,
-                    )
-                )
-        if devices:
-            return devices
-
-    return [
-        AudioDevice(
-            name="@DEFAULT_SINK@",
-            description="System default output (@DEFAULT_SINK@)",
-            is_default=True,
-            is_monitor=False,
-        )
-    ]
-
-
-def list_sources(include_monitors: bool = False) -> list[AudioDevice]:
-    """List microphone input sources via pactl."""
-    default_name = _get_default_device("source")
-    raw_json = _run_pactl(["-f", "json", "list", "sources"])
+def _list_devices(
+    kind: Literal["sink", "source"],
+    include_monitors: bool = False,
+) -> list[AudioDevice]:
+    """List output sinks or microphone input sources via pactl."""
+    plural = f"{kind}s"
+    default_name = _get_default_device(kind)
+    raw_json = _run_pactl(["-f", "json", "list", plural])
     if raw_json:
         try:
             items = json.loads(raw_json)
@@ -138,15 +90,15 @@ def list_sources(include_monitors: bool = False) -> list[AudioDevice]:
                 name = item.get("name", "")
                 if not name:
                     continue
-                is_mon = bool(item.get("monitor_source")) or name.endswith(".monitor")
-                if is_mon and not include_monitors:
-                    continue
+                if kind == "source":
+                    is_mon = bool(item.get("monitor_source")) or name.endswith(".monitor")
+                    if is_mon and not include_monitors:
+                        continue
                 devices.append(
                     AudioDevice(
                         name=name,
                         description=item.get("description") or name,
                         is_default=(name == default_name),
-                        is_monitor=is_mon,
                     )
                 )
             if devices:
@@ -155,35 +107,50 @@ def list_sources(include_monitors: bool = False) -> list[AudioDevice]:
         except (json.JSONDecodeError, TypeError, KeyError):
             pass
 
-    short = _run_pactl(["list", "short", "sources"])
+    short = _run_pactl(["list", "short", plural])
     if short:
         devices = []
         for line in short.splitlines():
             parts = line.split("\t")
             if len(parts) >= 2:
                 name = parts[1].strip()
-                is_mon = name.endswith(".monitor")
-                if is_mon and not include_monitors:
+                if kind == "source" and name.endswith(".monitor") and not include_monitors:
                     continue
                 devices.append(
                     AudioDevice(
                         name=name,
                         description=name,
                         is_default=(name == default_name),
-                        is_monitor=is_mon,
                     )
                 )
         if devices:
             return devices
 
+    if kind == "sink":
+        return [
+            AudioDevice(
+                name="@DEFAULT_SINK@",
+                description="System default output (@DEFAULT_SINK@)",
+                is_default=True,
+            )
+        ]
     return [
         AudioDevice(
             name="@DEFAULT_SOURCE@",
             description="System default microphone (@DEFAULT_SOURCE@)",
             is_default=True,
-            is_monitor=False,
         )
     ]
+
+
+def list_sinks() -> list[AudioDevice]:
+    """List output sinks via pactl."""
+    return _list_devices("sink", include_monitors=True)
+
+
+def list_sources(include_monitors: bool = False) -> list[AudioDevice]:
+    """List microphone input sources via pactl."""
+    return _list_devices("source", include_monitors=include_monitors)
 
 
 def resolve_device(kind: Literal["sink", "source"], name: str) -> AudioDevice:
@@ -226,6 +193,76 @@ def _build_play_command(wav_path: str, sink: str) -> list[str]:
         cmd.extend(["-d", sink])
     cmd.append(wav_path)
     return cmd
+
+
+def _remove_quietly(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _prepare_tone_playback(
+    freq_hz: float,
+    duration_s: float,
+    level_dbfs: float,
+    sink: str,
+    sample_rate: int,
+    channel: ChannelMode,
+) -> tuple[str, list[str]]:
+    _require_audio_tools()
+    tone = generate_test_tone(
+        freq_hz=freq_hz,
+        duration_s=duration_s,
+        level_dbfs=level_dbfs,
+        sample_rate=sample_rate,
+        channel=channel,
+    )
+    wav_path = _write_temp_wav(tone, sample_rate)
+    return wav_path, _build_play_command(wav_path, sink)
+
+
+def _build_parec_command(
+    source: str,
+    sample_rate: int,
+    latency_msec: int,
+    client_name: str,
+) -> list[str]:
+    cmd = [
+        "parec",
+        "--raw",
+        "--format=float32le",
+        f"--rate={sample_rate}",
+        "--channels=1",
+        f"--latency-msec={latency_msec}",
+        f"--client-name={client_name}",
+    ]
+    if source and source != "@DEFAULT_SOURCE@":
+        cmd.extend(["-d", source])
+    return cmd
+
+
+def _read_parec_stream(
+    stdout,
+    stop_event: threading.Event,
+    on_chunk: Callable[[np.ndarray], None],
+    chunk_samples: int = 2048,
+) -> None:
+    """Read raw float32le audio from a pipe, buffering unaligned trailing bytes."""
+    chunk_bytes = chunk_samples * 4
+    rem = b""
+    while not stop_event.is_set():
+        data = stdout.read(chunk_bytes)
+        if not data:
+            break
+        buf = rem + data
+        valid = len(buf) - (len(buf) % 4)
+        rem = buf[valid:]
+        if valid > 0:
+            arr = np.frombuffer(buf[:valid], dtype="<f4").copy()
+            on_chunk(arr)
 
 
 def _safe_terminate(proc: subprocess.Popen | None) -> None:
@@ -271,36 +308,20 @@ def run_sweep_capture(
     stop_reading = threading.Event()
     total_duration_s = len(playback_stereo) / float(sample_rate)
 
-    parec_cmd = [
-        "parec",
-        "--raw",
-        "--format=float32le",
-        f"--rate={sample_rate}",
-        "--channels=1",
-        "--latency-msec=20",
-        "--client-name=room-sweep",
-    ]
-    if source and source != "@DEFAULT_SOURCE@":
-        parec_cmd.extend(["-d", source])
-
+    parec_cmd = _build_parec_command(
+        source=source,
+        sample_rate=sample_rate,
+        latency_msec=20,
+        client_name="room-sweep",
+    )
     play_cmd = _build_play_command(wav_path, sink)
     player_name = play_cmd[0]
 
-    def _reader() -> None:
-        assert parec_proc is not None and parec_proc.stdout is not None
-        bytes_per_chunk = 2048 * 4  # 2048 float32 samples
-        while not stop_reading.is_set():
-            data = parec_proc.stdout.read(bytes_per_chunk)
-            if not data:
-                break
-            valid_len = len(data) - (len(data) % 4)
-            if valid_len <= 0:
-                continue
-            arr = np.frombuffer(data[:valid_len], dtype="<f4").copy()
-            chunks.append(arr)
-            if level_cb is not None:
-                rms_db, peak_db = _calc_levels_dbfs(arr)
-                level_cb(rms_db, peak_db)
+    def _on_chunk(arr: np.ndarray) -> None:
+        chunks.append(arr)
+        if level_cb is not None:
+            rms_db, peak_db = _calc_levels_dbfs(arr)
+            level_cb(rms_db, peak_db)
 
     reader_thread: threading.Thread | None = None
     try:
@@ -309,7 +330,12 @@ def run_sweep_capture(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        reader_thread = threading.Thread(target=_reader, daemon=True)
+        assert parec_proc.stdout is not None
+        reader_thread = threading.Thread(
+            target=_read_parec_stream,
+            args=(parec_proc.stdout, stop_reading, _on_chunk),
+            daemon=True,
+        )
         reader_thread.start()
 
         # Allow capture stream to stabilize before starting playback
@@ -349,10 +375,7 @@ def run_sweep_capture(
         _safe_terminate(parec_proc)
         if reader_thread is not None:
             reader_thread.join(timeout=1.5)
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+        _remove_quietly(wav_path)
 
     if not chunks:
         err = ""
@@ -378,11 +401,7 @@ class TonePlayer:
             self._proc = None
             self._wav_path = None
         _safe_terminate(proc)
-        if wav_path:
-            try:
-                os.remove(wav_path)
-            except OSError:
-                pass
+        _remove_quietly(wav_path)
 
     def play(
         self,
@@ -393,17 +412,15 @@ class TonePlayer:
         sample_rate: int = 48000,
         channel: ChannelMode = "both",
     ) -> None:
-        _require_audio_tools()
         self.stop()
-        tone = generate_test_tone(
+        wav_path, cmd = _prepare_tone_playback(
             freq_hz=freq_hz,
             duration_s=duration_s,
             level_dbfs=level_dbfs,
+            sink=sink,
             sample_rate=sample_rate,
             channel=channel,
         )
-        wav_path = _write_temp_wav(tone, sample_rate)
-        cmd = _build_play_command(wav_path, sink)
 
         proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with self._lock:
@@ -419,11 +436,7 @@ class TonePlayer:
                     self._wav_path = None
                 else:
                     old_wav = None
-            if old_wav:
-                try:
-                    os.remove(old_wav)
-                except OSError:
-                    pass
+            _remove_quietly(old_wav)
 
         threading.Thread(target=_cleanup, daemon=True).start()
 
@@ -445,35 +458,25 @@ class LiveMicMonitor:
         _require_audio_tools()
         self.stop()
         self._stop_event.clear()
-        cmd = [
-            "parec",
-            "--raw",
-            "--format=float32le",
-            f"--rate={sample_rate}",
-            "--channels=1",
-            "--latency-msec=40",
-            "--client-name=room-sweep-vu",
-        ]
-        if source and source != "@DEFAULT_SOURCE@":
-            cmd.extend(["-d", source])
+        cmd = _build_parec_command(
+            source=source,
+            sample_rate=sample_rate,
+            latency_msec=40,
+            client_name="room-sweep-vu",
+        )
 
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert self._proc.stdout is not None
 
-        def _loop() -> None:
-            assert self._proc is not None and self._proc.stdout is not None
-            chunk_bytes = 2048 * 4
-            while not self._stop_event.is_set():
-                data = self._proc.stdout.read(chunk_bytes)
-                if not data:
-                    break
-                valid = len(data) - (len(data) % 4)
-                if valid <= 0:
-                    continue
-                arr = np.frombuffer(data[:valid], dtype="<f4")
-                rms_db, peak_db = _calc_levels_dbfs(arr)
-                self._on_level(rms_db, peak_db)
+        def _on_chunk(arr: np.ndarray) -> None:
+            rms_db, peak_db = _calc_levels_dbfs(arr)
+            self._on_level(rms_db, peak_db)
 
-        self._thread = threading.Thread(target=_loop, daemon=True)
+        self._thread = threading.Thread(
+            target=_read_parec_stream,
+            args=(self._proc.stdout, self._stop_event, _on_chunk),
+            daemon=True,
+        )
         self._thread.start()
 
     def stop(self) -> None:
@@ -496,23 +499,18 @@ def play_tone_sync(
     channel: ChannelMode = "both",
 ) -> None:
     """Play a test sine tone synchronously (blocking)."""
-    _require_audio_tools()
-    tone = generate_test_tone(
+    wav_path, cmd = _prepare_tone_playback(
         freq_hz=freq_hz,
         duration_s=duration_s,
         level_dbfs=level_dbfs,
+        sink=sink,
         sample_rate=sample_rate,
         channel=channel,
     )
-    wav_path = _write_temp_wav(tone, sample_rate)
-    cmd = _build_play_command(wav_path, sink)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             err = (proc.stderr or "").strip()
             raise RuntimeError(f"Tone playback failed ({cmd[0]}): {err or 'unknown error'}")
     finally:
-        try:
-            os.remove(wav_path)
-        except OSError:
-            pass
+        _remove_quietly(wav_path)

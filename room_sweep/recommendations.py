@@ -1,20 +1,26 @@
-"""Speaker tuning guides (generic & Edifier ConneX) and EQ exporters (EasyEffects, APO, CSV)."""
+"""Speaker-agnostic tuning guide and EQ exporters (EasyEffects, Equalizer APO, CSV)."""
 
 from __future__ import annotations
 
 import csv
+from dataclasses import dataclass
 import json
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 import numpy as np
 
 from .dsp import MeasurementResult, ResonancePeak
 
-TuningProfile = Literal["generic", "edifier_connex"]
-
 STANDARD_EQ_BANDS = (31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
-EDIFIER_CONNEX_BANDS = (62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000)
+
+
+@dataclass
+class TuningGuide:
+    eq_bands: dict[int, float]
+    placement_notes: list[str]
+    between_bands_note: list[str]
+    summary: str
 
 
 def _max_excess_in_band(
@@ -37,87 +43,65 @@ def build_room_tuning_guide(
     peaks: list[ResonancePeak],
     freqs_hz: np.ndarray,
     excess_db: np.ndarray,
-    profile: TuningProfile = "generic",
-) -> dict[str, Any]:
-    """Generate practical speaker/boundary tuning recommendations from measured resonances."""
+) -> TuningGuide:
+    """Generate speaker-agnostic placement notes and a 10-band graphic EQ approximation."""
     freqs = np.asarray(freqs_hz, dtype=np.float64)
     excess = np.asarray(excess_db, dtype=np.float64)
-
-    bands = EDIFIER_CONNEX_BANDS if profile == "edifier_connex" else STANDARD_EQ_BANDS
 
     sub_excess = _max_excess_in_band(freqs, excess, 35.0, 65.0)
     corner_excess = _max_excess_in_band(freqs, excess, 65.0, 160.0)
     desk_excess = _max_excess_in_band(freqs, excess, 165.0, 250.0)
 
-    if corner_excess >= 6.0:
-        acoustic_space = "-4 dB"
-        acoustic_space_db = 4.0
-    elif corner_excess >= 3.0:
-        acoustic_space = "-2 dB"
-        acoustic_space_db = 2.0
-    else:
-        acoustic_space = "0 dB"
-        acoustic_space_db = 0.0
+    placement_notes: list[str] = []
+    if sub_excess >= 4.0:
+        placement_notes.append(
+            f"Sub-bass buildup (35–65 Hz, +{sub_excess:.1f} dB): "
+            "typical room mode or boundary loading; pull speakers slightly away from walls/corners if possible."
+        )
+    if corner_excess >= 3.0:
+        placement_notes.append(
+            f"Low-bass buildup (65–160 Hz, +{corner_excess:.1f} dB): "
+            "likely wall/corner coupling; if your speakers have a rear bass/boundary trim, test a small cut and re-measure."
+        )
+    if desk_excess >= 3.0:
+        placement_notes.append(
+            f"Upper-bass/low-mid hump (165–250 Hz, +{desk_excess:.1f} dB): "
+            "often desk-bounce / SBIR reflection; try angling monitors up on stands/pads or shifting front/back."
+        )
+    if not placement_notes:
+        placement_notes.append(
+            "No severe broad bass buildup detected across 35–250 Hz."
+        )
 
-    desktop_control = desk_excess >= 3.0
-
-    low_cutoff_hz: int | None = None
-    if sub_excess >= 6.0:
-        low_cutoff_hz = 60
-    elif sub_excess >= 4.0:
-        low_cutoff_hz = 50
-
-    eq_bands: dict[int, float] = {b: 0.0 for b in bands}
+    eq_bands: dict[int, float] = {b: 0.0 for b in STANDARD_EQ_BANDS}
     between_bands: list[str] = []
 
     for peak in peaks:
-        band = _nearest_band(peak.freq_hz, bands)
-        # Subtract approximate attenuation already provided by boundary/desk controls to avoid double-cutting
-        tuning_cut = 0.0
-        if peak.freq_hz < 160.0:
-            tuning_cut += acoustic_space_db
-        if desktop_control and 165.0 <= peak.freq_hz <= 240.0:
-            tuning_cut += 4.0
-        if low_cutoff_hz is not None and peak.freq_hz <= float(low_cutoff_hz):
-            tuning_cut += 4.0
-
-        residual_excess = max(0.0, peak.excess_db - tuning_cut)
-
+        band = _nearest_band(peak.freq_hz, STANDARD_EQ_BANDS)
         dist_oct = abs(float(np.log2(max(peak.freq_hz, 1.0) / band)))
         if dist_oct > 0.25:
             between_bands.append(
                 f"{peak.freq_hz:.1f} Hz ({peak.note}, +{peak.excess_db:.1f} dB) falls between fixed graphic EQ bands"
             )
-            target_cut = -min(round(residual_excess * 0.5, 1), 4.0) if residual_excess > 0.0 else 0.0
+            target_cut = -min(round(peak.excess_db * 0.5, 1), 4.0)
         else:
-            target_cut = -min(round(residual_excess * 0.75, 1), 6.0) if residual_excess > 0.0 else 0.0
+            target_cut = -min(round(peak.excess_db * 0.75, 1), 6.0)
 
         eq_bands[band] = min(eq_bands[band], target_cut)
 
     eq_bands = {b: round(v, 1) for b, v in eq_bands.items()}
 
-    if profile == "edifier_connex":
-        lines = [
-            "=== Suggested Tuning Guide — Edifier ConneX ===",
-            "• Base mode: Monitor (rear physical LOW knob at 0 dB).",
-            f"• Acoustic Space: {acoustic_space}",
-            f"• Desktop Control (~200 Hz): {'Enabled (-4 dB)' if desktop_control else 'Disabled'}",
-            f"• Low Cutoff: {f'{low_cutoff_hz} Hz' if low_cutoff_hz else 'Off (or 40 Hz)'}",
-            "",
-            "9-band graphic EQ — residual fine cuts on top of Acoustic Tuning (dB):",
-        ]
-    else:
-        lines = [
-            "=== Suggested Tuning Guide — Generic Monitors / Speakers ===",
-            "• Start with neutral/flat speaker tone controls (rear bass trim at 0 dB).",
-            f"• Boundary / Acoustic Space switch (wall/corner bass trim): {acoustic_space}",
-            f"• Desk-bounce / Low-Mid switch (~200 Hz): {'Enabled (-4 dB)' if desktop_control else 'Disabled'}",
-            f"• High-pass / Low-cut filter: {f'{low_cutoff_hz} Hz' if low_cutoff_hz else 'Off'}",
-            "",
-            "10-band graphic EQ — residual cuts if you do not use parametric EQ (dB):",
-        ]
+    lines = [
+        "=== Room Tuning Guide (Speaker-Agnostic) ===",
+        "Placement & acoustic observations:",
+    ]
+    for note in placement_notes:
+        lines.append(f"• {note}")
 
-    for b in bands:
+    lines.append("")
+    lines.append("10-band graphic EQ — cut-only approximation (if not using parametric EQ):")
+
+    for b in STANDARD_EQ_BANDS:
         label = f"{b} Hz" if b < 1000 else f"{b // 1000} kHz"
         val = eq_bands[b]
         lines.append(f"  - {label:>6}: {val:+.1f} dB" if val != 0.0 else f"  - {label:>6}:  0.0 dB")
@@ -129,17 +113,17 @@ def build_room_tuning_guide(
             lines.append(f"  ! {note}")
 
     lines.append("")
-    lines.append("Tip: If you use EasyEffects / parametric EQ below, leave graphic EQ bands at 0 dB to avoid double-cutting.")
+    lines.append(
+        "Tip: If you apply parametric filters in EasyEffects / APO below, leave any graphic EQ "
+        "or speaker tone controls flat (0 dB) to avoid double-cutting."
+    )
 
-    return {
-        "profile": profile,
-        "acoustic_space": acoustic_space,
-        "desktop_control": desktop_control,
-        "low_cutoff_hz": low_cutoff_hz,
-        "eq_bands": eq_bands,
-        "between_bands_note": between_bands,
-        "summary": "\n".join(lines),
-    }
+    return TuningGuide(
+        eq_bands=eq_bands,
+        placement_notes=placement_notes,
+        between_bands_note=between_bands,
+        summary="\n".join(lines),
+    )
 
 
 def default_easyeffects_output_dir() -> Path:

@@ -51,7 +51,6 @@ jobs:
       - name: Run unit & headless GUI tests
         env:
           QT_QPA_PLATFORM: offscreen
-          MPLCONFIGDIR: /tmp/mpl-ci
         run: python -m unittest discover -s tests -v
 
       - name: CLI smoke tests
@@ -59,3 +58,5 @@ jobs:
           room-sweep --help >/dev/null
           room-sweep --demo --full-curve >/dev/null
           ./run.sh --demo >/dev/null
+          REPO_DIR="$PWD"
+          (cd /tmp && "$REPO_DIR/run.sh" --demo --export-csv room-sweep-ci-smoke.csv >/dev/null && test -f /tmp/room-sweep-ci-smoke.csv && rm -f /tmp/room-sweep-ci-smoke.csv)

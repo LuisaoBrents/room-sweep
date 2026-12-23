@@ -15,7 +15,6 @@ from .dsp import (
     generate_synthetic_demo,
 )
 from .recommendations import (
-    TuningProfile,
     build_room_tuning_guide,
     export_equalizer_apo_text,
     save_easyeffects_preset,
@@ -23,14 +22,22 @@ from .recommendations import (
 )
 
 
-def _normalize_profile(raw: str) -> TuningProfile:
-    return "edifier_connex" if raw == "edifier-connex" else "generic"
+def _handle_exports(
+    result: MeasurementResult,
+    export_csv: str | None,
+    export_easyeffects: str | None,
+) -> None:
+    if export_csv:
+        saved_csv = save_measurement_csv(result, export_csv)
+        print(f"\nCSV curve saved to: {saved_csv}")
+    if export_easyeffects:
+        saved = save_easyeffects_preset(result.peaks, export_easyeffects)
+        print(f"\nEasyEffects preset saved to: {saved}")
 
 
 def _print_result(
     result: MeasurementResult,
     full_curve: bool = False,
-    profile: TuningProfile = "generic",
 ) -> None:
     print(f"\n=== {result.label} ===")
     print(
@@ -63,8 +70,8 @@ def _print_result(
                 f"{d.depth_db:+5.1f} dB | Width: {d.bandwidth_hz:4.1f} Hz"
             )
 
-    guide = build_room_tuning_guide(result.peaks, result.freqs_hz, result.excess_db, profile=profile)
-    print("\n" + guide["summary"])
+    guide = build_room_tuning_guide(result.peaks, result.freqs_hz, result.excess_db)
+    print("\n" + guide.summary)
     print("\nEqualizer APO:")
     print(export_equalizer_apo_text(result.peaks).rstrip())
 
@@ -113,12 +120,6 @@ def main(argv: list[str] | None = None) -> int:
         help="Upper frequency bound (Hz) for peak/dip detection (default: 300; <= 300 Hz recommended for uncalibrated mics).",
     )
     parser.add_argument(
-        "--profile",
-        choices=("generic", "edifier-connex"),
-        default="generic",
-        help="Speaker tuning guide profile (default: generic).",
-    )
-    parser.add_argument(
         "--full-curve",
         action="store_true",
         help="Print the full response curve at 1/12-octave resolution in the terminal.",
@@ -135,7 +136,6 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
-    profile = _normalize_profile(args.profile)
 
     if args.devices:
         print("=== Outputs (sinks) ===")
@@ -163,13 +163,8 @@ def main(argv: list[str] | None = None) -> int:
             smooth_fraction=args.smooth,
             max_eq_freq=args.max_eq_freq,
         )
-        _print_result(result, full_curve=args.full_curve, profile=profile)
-        if args.export_csv:
-            saved_csv = save_measurement_csv(result, args.export_csv)
-            print(f"\nCSV curve saved to: {saved_csv}")
-        if args.export_easyeffects:
-            saved = save_easyeffects_preset(result.peaks, args.export_easyeffects)
-            print(f"\nEasyEffects preset saved to: {saved}")
+        _print_result(result, full_curve=args.full_curve)
+        _handle_exports(result, args.export_csv, args.export_easyeffects)
         return 0
 
     if args.test_tone is not None:
@@ -192,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.sweep:
         sink_dev = resolve_device("sink", args.sink)
         source_dev = resolve_device("source", args.source)
-        playback, _, inv_filter = generate_ess(cfg)
+        playback, inv_filter = generate_ess(cfg)
         print(
             f"Output: {sink_dev.description} ({sink_dev.name})\n"
             f"Mic: {source_dev.description} ({source_dev.name})\n"
@@ -215,13 +210,8 @@ def main(argv: list[str] | None = None) -> int:
             smooth_fraction=args.smooth,
             analysis_f_max=args.max_eq_freq,
         )
-        _print_result(result, full_curve=args.full_curve, profile=profile)
-        if args.export_csv:
-            saved_csv = save_measurement_csv(result, args.export_csv)
-            print(f"\nCSV curve saved to: {saved_csv}")
-        if args.export_easyeffects:
-            saved = save_easyeffects_preset(result.peaks, args.export_easyeffects)
-            print(f"\nEasyEffects preset saved to: {saved}")
+        _print_result(result, full_curve=args.full_curve)
+        _handle_exports(result, args.export_csv, args.export_easyeffects)
         return 0
 
     # Default: launch PyQt6 desktop GUI
