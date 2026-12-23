@@ -290,13 +290,6 @@ def _estimate_bandwidth_hz(
     return bw
 
 
-def _roi_bounds(freqs_log: np.ndarray, f_min: float, f_max: float) -> tuple[float, float]:
-    """Clamp analysis ROI inward from sweep edges to prevent fade roll-off artifacts."""
-    lo = max(f_min, float(freqs_log[0]) * _EDGE_LOW_FACTOR)
-    hi = min(f_max, float(freqs_log[-1]) * _EDGE_HIGH_FACTOR)
-    return lo, hi
-
-
 def _find_roi_extrema(
     freqs_log: np.ndarray,
     curve: np.ndarray,
@@ -305,13 +298,16 @@ def _find_roi_extrema(
     min_height_db: float,
     prominence_ratio: float,
 ) -> list[tuple[int, float, float, float]]:
-    """Find peaks on a positive curve inside the edge-guarded ROI."""
-    lo, hi = _roi_bounds(freqs_log, f_min, f_max)
-    if hi <= lo:
+    """Find peaks across the edge-guarded sweep band, then filter to [f_min, f_max]."""
+    band_lo = float(freqs_log[0]) * _EDGE_LOW_FACTOR
+    band_hi = float(freqs_log[-1]) * _EDGE_HIGH_FACTOR
+    roi_lo = max(f_min, band_lo)
+    roi_hi = min(f_max, band_hi)
+    if roi_hi <= roi_lo:
         return []
 
-    roi_indices = np.where((freqs_log >= lo) & (freqs_log <= hi))[0]
-    if len(roi_indices) < 5:
+    search_indices = np.where((freqs_log >= band_lo) & (freqs_log <= band_hi))[0]
+    if len(search_indices) < 5:
         return []
 
     if len(freqs_log) > 1:
@@ -321,7 +317,7 @@ def _find_roi_extrema(
         min_dist = 3
 
     locs, _ = signal.find_peaks(
-        curve[roi_indices],
+        curve[search_indices],
         height=min_height_db,
         prominence=min_height_db * prominence_ratio,
         distance=min_dist,
@@ -329,12 +325,36 @@ def _find_roi_extrema(
 
     extrema: list[tuple[int, float, float, float]] = []
     for loc in locs:
-        global_idx = int(roi_indices[loc])
+        global_idx = int(search_indices[loc])
         f0 = float(freqs_log[global_idx])
+        if not (roi_lo <= f0 <= roi_hi):
+            continue
         val = float(curve[global_idx])
         bw = _estimate_bandwidth_hz(freqs_log, curve, global_idx)
         extrema.append((global_idx, f0, val, bw))
     return extrema
+
+
+def _has_valley_shoulders(
+    freqs_log: np.ndarray,
+    mag_smooth_db: np.ndarray,
+    idx: int,
+    min_shoulder_db: float,
+    window_oct: float = 0.75,
+) -> bool:
+    """Return True if the smoothed magnitude rises by min_shoulder_db on both sides of idx."""
+    f0 = float(freqs_log[idx])
+    val = float(mag_smooth_db[idx])
+    factor = 2.0 ** window_oct
+
+    left_mask = (freqs_log >= f0 / factor) & (freqs_log < f0)
+    right_mask = (freqs_log > f0) & (freqs_log <= f0 * factor)
+    if not np.any(left_mask) or not np.any(right_mask):
+        return False
+
+    left_rise = float(np.max(mag_smooth_db[left_mask])) - val
+    right_rise = float(np.max(mag_smooth_db[right_mask])) - val
+    return left_rise >= min_shoulder_db and right_rise >= min_shoulder_db
 
 
 def detect_resonances(
@@ -394,6 +414,10 @@ def detect_dips(
     for global_idx, f0, depth_pos, bw in _find_roi_extrema(
         freqs_log, neg_excess_full, f_min, f_max, min_depth_db, prominence_ratio=0.55
     ):
+        if not _has_valley_shoulders(
+            freqs_log, mag_smooth_db, global_idx, min_shoulder_db=min_depth_db * 0.5
+        ):
+            continue
         raw_val = float(mag_smooth_db[global_idx])
         dips.append(
             ResonanceDip(
@@ -528,13 +552,25 @@ def _compute_log_response(
     freqs_lin = np.fft.rfftfreq(n_fft, d=1.0 / fs)
     mag_lin_db = 20.0 * np.log10(np.maximum(spec, 1e-12))
 
-    smooth_lin_db = fractional_octave_smooth(freqs_lin, mag_lin_db, smooth_fraction)
-    baseline_lin_db = fractional_octave_smooth(freqs_lin, mag_lin_db, 0.75)
+    # Restrict smoothing to the swept passband (+1 bracketing bin on each side)
+    # so out-of-band noise floor does not drag down the wide baseline near f_start/f_end.
+    in_band = np.where((freqs_lin >= config.f_start) & (freqs_lin <= config.f_end))[0]
+    if len(in_band) >= 2:
+        lo_i = max(0, int(in_band[0]) - 1)
+        hi_i = min(len(freqs_lin), int(in_band[-1]) + 2)
+        freqs_band = freqs_lin[lo_i:hi_i]
+        mag_band_db = mag_lin_db[lo_i:hi_i]
+    else:
+        freqs_band = freqs_lin
+        mag_band_db = mag_lin_db
+
+    smooth_band_db = fractional_octave_smooth(freqs_band, mag_band_db, smooth_fraction)
+    baseline_band_db = fractional_octave_smooth(freqs_band, mag_band_db, 0.75)
 
     freqs_log = np.geomspace(config.f_start, config.f_end, n_points)
-    mag_raw_log = np.interp(freqs_log, freqs_lin, mag_lin_db)
-    mag_smooth_log = np.interp(freqs_log, freqs_lin, smooth_lin_db)
-    baseline_log = np.interp(freqs_log, freqs_lin, baseline_lin_db)
+    mag_raw_log = np.interp(freqs_log, freqs_band, mag_band_db)
+    mag_smooth_log = np.interp(freqs_log, freqs_band, smooth_band_db)
+    baseline_log = np.interp(freqs_log, freqs_band, baseline_band_db)
 
     mag_raw, mag_smooth, baseline, excess = _normalize_curves(
         freqs_log, mag_raw_log, mag_smooth_log, baseline_log

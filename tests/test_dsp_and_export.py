@@ -291,6 +291,49 @@ class TestDSP(unittest.TestCase):
         self.assertAlmostEqual(float(np.median(reavg.mag_smooth_db[ref_mask])), 0.0, delta=1e-6)
         self.assertAlmostEqual(float(np.median(reavg.mag_raw_db[ref_mask])), 0.0, delta=0.5)
 
+    def test_baseline_no_out_of_band_droop_near_f_end(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0)
+        playback, inv_filter = generate_ess(cfg)
+        rec = playback[:, 0].astype(np.float64)
+        result = analyze_recording(rec, inv_filter, cfg, label="FlatBandEdge")
+        mask = (result.freqs_hz >= 40.0) & (result.freqs_hz <= 950.0)
+        self.assertLess(float(np.max(np.abs(result.excess_db[mask]))), 1.0)
+
+    def test_peak_near_max_eq_freq_boundary_is_detected(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0)
+        playback, inv_filter = generate_ess(cfg)
+        sig = signal.sosfilt(
+            biquad_peaking_sos(285.0, 7.5, 3.5, cfg.sample_rate),
+            playback[:, 0].astype(np.float64),
+        )
+        result = analyze_recording(sig, inv_filter, cfg, label="EdgePeak", analysis_f_max=300.0)
+        self.assertTrue(
+            any(abs(p.freq_hz - 285.0) / 285.0 <= 0.04 for p in result.peaks),
+            f"285 Hz peak not detected near 300 Hz boundary: {result.peaks}",
+        )
+
+    def test_speaker_rolloff_does_not_trigger_false_dip(self) -> None:
+        cfg = SweepConfig(sample_rate=48000, f_start=25.0, f_end=1000.0, duration_s=4.0)
+        playback, inv_filter = generate_ess(cfg)
+        fs = cfg.sample_rate
+        sos = np.vstack(
+            [
+                signal.butter(4, 50.0, btype="highpass", fs=fs, output="sos"),
+                biquad_peaking_sos(38.0, -1.5, 5.0, fs),
+                biquad_peaking_sos(175.0, -8.0, 4.0, fs),
+            ]
+        )
+        sig = signal.sosfilt(sos, playback[:, 0].astype(np.float64))
+        result = analyze_recording(sig, inv_filter, cfg, label="RolloffCheck")
+        self.assertTrue(
+            any(abs(d.freq_hz - 175.0) / 175.0 <= 0.05 for d in result.dips),
+            f"Genuine 175 Hz dip not detected: {result.dips}",
+        )
+        self.assertFalse(
+            any(d.freq_hz < 50.0 for d in result.dips),
+            f"False roll-off dip detected below 50 Hz: {result.dips}",
+        )
+
 
 class TestAudioIOHelpers(unittest.TestCase):
     def test_check_audio_tools_reports_missing(self) -> None:
